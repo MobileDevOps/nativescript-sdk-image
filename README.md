@@ -9,7 +9,7 @@
 
 Build the Android app of your [NativeScript](https://nativescript.org) project in your CI pipeline, without installing the Android SDK, a JDK or Node.js. The image contains the NativeScript CLI, Node.js, the Android SDK and JDK 21, and creates the signed `.apk` and `.aab` files with one command.
 
-It works with all NativeScript flavors (TypeScript, JavaScript, Angular, Vue, Svelte, React), with npm, Yarn and pnpm, and on `linux/amd64` and `linux/arm64`.
+It works with all NativeScript flavors (TypeScript, JavaScript, Angular, Vue, Svelte, React), with npm, Yarn and pnpm (with a flat `node_modules` folder), and on `linux/amd64` and `linux/arm64`.
 
 ## Quick start
 
@@ -76,11 +76,16 @@ Don't commit the key store. Store it as a secret of your CI, base64 encoded: `ba
 
 | Option | Description |
 |---|---|
+| `--release` | Builds a signed release. This is the default. |
+| `--debug` | Builds a debug app, signed with the debug key of the container |
 | `--format <format>` | `apk`, `aab` or `both`. Default: `both` for release builds, `apk` for debug builds |
 | `--output <folder>` | Folder for the files, relative to the project. Default: `dist` |
 | `--skip-install` | Doesn't install the dependencies |
 | `<project folder>` | Builds the project in this folder, for example `apps/mobile` |
 | `-- <arguments>` | Passes all further arguments to `ns build android`, for example `-- --env.production` or `-- --compileSdk 36` |
+| `-h`, `--help` | Shows all options |
+
+Before each build, `ns-build` deletes the files of an earlier build of the same type from the output folder, so that your CI doesn't upload an old app.
 
 ### Signing
 
@@ -88,11 +93,13 @@ Release builds read the key from these environment variables:
 
 | Variable | Description |
 |---|---|
-| `ANDROID_KEYSTORE_FILE` | Path to the key store, or |
-| `ANDROID_KEYSTORE_BASE64` | Content of the key store, base64 encoded. `ns-build` writes it to a temporary file, which it deletes after the build. |
+| `ANDROID_KEYSTORE_FILE` | Path to the key store, relative to the current folder, or |
+| `ANDROID_KEYSTORE_BASE64` | Content of the key store, base64 encoded. `ns-build` writes it to a temporary file, which it deletes after the build. It wins over `ANDROID_KEYSTORE_FILE`. |
 | `ANDROID_KEYSTORE_PASSWORD` | Password of the key store |
 | `ANDROID_KEY_ALIAS` | Alias of the key |
 | `ANDROID_KEY_PASSWORD` | Password of the key. Default: the password of the key store, which is always the case for PKCS12 key stores |
+
+The install scripts of your dependencies don't get the key store and the passwords. The NativeScript CLI passes the passwords to Gradle as command line arguments, so other processes on the same machine can see them while the build runs. Use CI runners that only run your own jobs for release builds.
 
 You can also run every step yourself. `node`, `npm`, `yarn`, `pnpm` and `ns` work as usual in the image, for example `ns build android --release --aab --key-store-path …`.
 
@@ -217,6 +224,7 @@ The image is available for `linux/amd64` and `linux/arm64`. Node.js, the JDK and
 | `A release build needs a key store` | Set the [signing variables](#signing), or build a debug app with `ns-build --debug` |
 | `Can't open the key "…" in the key store` | The alias or one of the passwords is wrong. For a PKCS12 key store, the password of the key is the password of the key store. |
 | `pnpm uses the isolated node linker` | NativeScript needs a flat `node_modules` folder. Add `nodeLinker: hoisted` to `pnpm-workspace.yaml` (or `node-linker=hoisted` to `.npmrc`), run `pnpm install` and commit the changes. |
+| `Yarn uses Plug'n'Play` | NativeScript needs a `node_modules` folder. Add `nodeLinker: node-modules` to `.yarnrc.yml`, run `yarn install` and commit the changes. |
 | `ERR_PNPM_IGNORED_BUILDS` | pnpm asks you to allow the install scripts of your dependencies. Run `pnpm approve-builds` once and commit the changed file. |
 | `npm ci` can only install packages when your `package.json` and `package-lock.json` are in sync | Run `npm install` and commit the changed `package-lock.json` |
 | A build on arm64 Linux fails in a task that runs `aapt2` | Install the x86_64 emulation, see [Run it on arm64](#run-it-on-arm64) |

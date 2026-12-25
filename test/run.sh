@@ -102,8 +102,34 @@ ns-build --debug --skip-install
 "$apksigner" verify sample/dist/app-debug.apk
 test ! -e sample/dist/app-debug.aab
 
+# The project folder as argument, with a key store path and an output folder relative to
+# the current folder. Files of an earlier build have to disappear from the output folder.
+mkdir -p keys sample/out
+cp /tmp/sample.keystore keys/
+touch sample/out/app-release.aab
+ANDROID_KEYSTORE_FILE=keys/sample.keystore ANDROID_KEYSTORE_PASSWORD="sample-store-pass" \
+  ANDROID_KEY_ALIAS="upload" ANDROID_KEY_PASSWORD="sample-key-pass" \
+  ns-build sample --format apk --output out --skip-install
+"$apksigner" verify --print-certs sample/out/app-release.apk | grep "CN=nativescript-sdk-image test"
+test ! -e sample/out/app-release.aab
+rm -r keys
+
+# The created files of all builds belong to the owner of the project
+if find sample -not -user 1000 | grep .; then
+  echo "ns-build left files of root in the project" >&2
+  exit 1
+fi
+
+# Yarn 1, in a folder with a space in its name
+cp -r "$HOME/app/sample" "/tmp/yarn app"
+cd "/tmp/yarn app"
+rm -rf node_modules platforms dist out package-lock.json
+yarn install
+ns-build --debug
+"$apksigner" verify dist/app-debug.apk
+
 # pnpm, which needs a flat node_modules folder for NativeScript
-cp -r sample /tmp/pnpm-sample
+cp -r "$HOME/app/sample" /tmp/pnpm-sample
 cd /tmp/pnpm-sample
 rm -rf node_modules platforms dist package-lock.json
 printf 'allowBuilds:\n  "@nativescript/core": true\n  "@parcel/watcher": true\n  core-js-pure: true\n' > pnpm-workspace.yaml
@@ -120,6 +146,27 @@ ns-build --debug
 
 # Wrong input has to fail with a clear message
 mkdir -p /tmp/empty
+
+# Yarn with Plug'n'Play
+mkdir -p /tmp/pnp
+cp "$HOME/app/sample/package.json" "$HOME/app/sample/nativescript.config.ts" /tmp/pnp/
+touch /tmp/pnp/yarn.lock /tmp/pnp/.pnp.cjs
+cd /tmp/pnp
+if ns-build --debug --skip-install > /tmp/wrong.log 2>&1; then
+  echo "ns-build accepted Yarn Plug'n'Play" >&2
+  exit 1
+fi
+grep "Yarn uses Plug'n'Play" /tmp/wrong.log
+
+# More than one project
+mkdir -p /tmp/multi/a /tmp/multi/b
+touch /tmp/multi/a/nativescript.config.ts /tmp/multi/b/nativescript.config.js
+cd /tmp/multi
+if ns-build --debug > /tmp/wrong.log 2>&1; then
+  echo "ns-build accepted two projects" >&2
+  exit 1
+fi
+grep "Found more than one NativeScript project" /tmp/wrong.log
 cd /tmp/empty
 if ns-build --debug > /tmp/wrong.log 2>&1; then
   echo "ns-build accepted a folder without project" >&2

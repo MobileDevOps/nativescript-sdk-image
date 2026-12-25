@@ -22,7 +22,7 @@ Options:
 
 Release builds need a key store. Set these environment variables:
   ANDROID_KEYSTORE_FILE       Path to the key store, or
-  ANDROID_KEYSTORE_BASE64     Content of the key store, base64 encoded
+  ANDROID_KEYSTORE_BASE64     Content of the key store, base64 encoded (wins over the file)
   ANDROID_KEYSTORE_PASSWORD   Password of the key store
   ANDROID_KEY_ALIAS           Alias of the key
   ANDROID_KEY_PASSWORD        Password of the key (default: password of the key store)
@@ -62,6 +62,9 @@ while [ $# -gt 0 ]; do
 done
 ns_args=("$@")
 
+# A relative key store path is relative to the folder of the command, not of the project
+[ -z "${ANDROID_KEYSTORE_FILE:-}" ] || ANDROID_KEYSTORE_FILE="$(realpath -m "$ANDROID_KEYSTORE_FILE")"
+
 if [ -z "$format" ]; then
   if [ "$type" = "release" ]; then format="both"; else format="apk"; fi
 fi
@@ -77,7 +80,7 @@ esac
 mount_hint=("Run the command in the folder of your app, and mount it with"
   "-v \"\$PWD:/home/mobiledevops/app\" if you use docker run.")
 
-is_project() { compgen -G "$1/nativescript.config.[jt]s" > /dev/null; }
+is_project() { [ -f "$1/nativescript.config.ts" ] || [ -f "$1/nativescript.config.js" ]; }
 
 if [ -z "$project" ]; then
   if is_project .; then
@@ -120,26 +123,30 @@ esac
 # --- Prepare signing --------------------------------------------------------------------
 
 temp="$(mktemp -d)"
+touch "$temp/start"
 finish() {
   local status=$?
-  rm -rf "$temp"
-  # The container runs as root. Give the created files to the owner of the project, so
-  # that they can be changed and deleted on a Linux host.
+  # The container runs as root. Give the files that this build created or changed to the
+  # owner of the project, so that they can be changed and deleted on a Linux host.
   local owner
   owner="$(stat -c %u:%g "$project")"
   if [ "$(id -u)" = "0" ] && [ "${owner%%:*}" != "0" ]; then
-    find "$root" "$output" -user 0 -exec chown -h "$owner" {} + 2> /dev/null || true
+    find "$root" "$output" -user 0 -cnewer "$temp/start" -exec chown -h "$owner" {} + 2> /dev/null || true
   fi
+  rm -rf "$temp"
   exit "$status"
 }
 trap finish EXIT
+# Clean up when the CI cancels the job, also if ns-build is the first process of the container
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 sign_args=()
 if [ "$type" = "release" ]; then
   keystore="${ANDROID_KEYSTORE_FILE:-}"
   if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
     keystore="$temp/release.keystore"
-    (umask 077 && printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -di > "$keystore") 2> /dev/null \
+    (umask 077 && printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore") 2> /dev/null \
       || fail "ANDROID_KEYSTORE_BASE64 is not valid base64"
   fi
   [ -n "$keystore" ] || fail "A release build needs a key store" \
@@ -164,16 +171,19 @@ fi
 
 if $install; then
   step "Installing dependencies with $pm"
-  cd "$root"
-  case "$pm" in
-    npm) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;
-    # CI=true: pnpm must not ask before it replaces node_modules
-    pnpm) CI=true pnpm install --frozen-lockfile ;;
-    yarn)
-      if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile
-      else yarn install --immutable; fi ;;
-  esac
-  cd "$project"
+  # The install scripts of the dependencies don't get the signing secrets
+  (
+    unset ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_PASSWORD
+    cd "$root"
+    case "$pm" in
+      npm) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;
+      # CI=true: pnpm must not ask before it replaces node_modules
+      pnpm) CI=true pnpm install --frozen-lockfile ;;
+      yarn)
+        if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile
+        else yarn install --immutable; fi ;;
+    esac
+  )
 fi
 
 # The webpack configuration of NativeScript finds its loaders only in a flat node_modules
@@ -183,6 +193,18 @@ if [ "$pm" = "pnpm" ] && grep -qE 'nodeLinker"?: *"?isolated' "$root/node_module
     "\"node-linker=hoisted\" to .npmrc, run pnpm install and commit the changes."
 fi
 
+if [ "$pm" = "yarn" ] && [ -f "$root/.pnp.cjs" ]; then
+  fail "NativeScript needs a node_modules folder, but Yarn uses Plug'n'Play" \
+    "Add \"nodeLinker: node-modules\" to .yarnrc.yml, run yarn install and commit the changes."
+fi
+
+# Usage and error reporting are off in the image. Turn them off, too, if the CI sets
+# another HOME, unless they are already set there.
+if ! grep -qs TrackFeatureUsage "$HOME/.local/share/.nativescript-cli/user-settings.json"; then
+  ns usage-reporting disable > /dev/null
+  ns error-reporting disable > /dev/null
+fi
+
 # The NativeScript CLI installs missing packages, for example the Android runtime, with
 # the package manager of the project
 case "$pm" in
@@ -190,6 +212,9 @@ case "$pm" in
   *) ns_pm="$pm" ;;
 esac
 ns package-manager set "$ns_pm" > /dev/null
+
+# Files of an earlier build must not end up in the upload of the CI
+rm -f "$output"/*-"$type".apk "$output"/*-"$type".aab
 
 files=()
 outputs="platforms/android/app/build/outputs"
